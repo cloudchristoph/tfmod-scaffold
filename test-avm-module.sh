@@ -30,6 +30,33 @@ fi
 echo "Cloning $REPO_URL to $TEMP_DIR"
 git clone "$REPO_URL" "$TEMP_DIR" || { echo "Failed to clone $REPO_URL"; exit 1; }
 
+# The HashiCorp PGP signing subkey used to sign Terraform releases expired in
+# April 2026.  tenv's auto-install mode cannot accept CLI flags, so the only
+# clean fix is to pre-install Terraform once with `tenv tf install --skip-signature`
+# into a Docker named volume and then mount that populated tenv root into the
+# main container with TENV_AUTO_INSTALL=false.  tenv will find the binary
+# already installed and proxy to it without repeating the PGP check.
+TENV_VOLUME="tenv_preinstall_$$"
+docker volume create --label "tenv-preinstall=1" "$TENV_VOLUME" > /dev/null
+trap 'docker volume rm '"$TENV_VOLUME"' > /dev/null 2>&1 || true' EXIT
+
+echo "Pre-installing Terraform via tenv (--skip-signature)..."
+docker run --rm \
+    -v "${TENV_VOLUME}:/home/runtimeuser/.tenv" \
+    "$DOCKER_IMAGE" \
+    tenv tf install --skip-signature
+
 # Run pre-commit check
 echo "Running pre-commit check"
-docker run --rm -v "$(pwd):/scaffold" -e LOCAL_SCRIPT="/scaffold/avm_scripts" -e MPTF_DIR="/scaffold/avm_mapotf" -v "$TEMP_DIR:/src" -w /src "$DOCKER_IMAGE" bash -c 'make pre-commit && git add -A && git commit -am "test" && make pr-check' || { echo "pre-commit failed"; exit 1; }
+docker run --rm \
+    -v "$(pwd):/scaffold" \
+    -e LOCAL_SCRIPT="/scaffold/avm_scripts" \
+    -e MPTF_DIR="/scaffold/avm_mapotf" \
+    -v "$TEMP_DIR:/src" \
+    -v "${TENV_VOLUME}:/home/runtimeuser/.tenv" \
+    -v "${HOME}/.azure:/home/runtimeuser/.azure" \
+    -e TENV_AUTO_INSTALL=false \
+    -w /src \
+    "$DOCKER_IMAGE" \
+    bash -c 'make pre-commit && git add -A && git commit -am "test" && make pr-check' \
+    || { echo "pre-commit failed"; exit 1; }
